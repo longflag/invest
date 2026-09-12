@@ -156,17 +156,138 @@ def generate_sample_data(
     return df
 
 
-def generate_all_sample_commodities(seed: int = 42) -> dict[str, pd.DataFrame]:
-    """모든 원자재 샘플 데이터 생성"""
+def generate_backtest_series(
+    profile: dict,
+    days: int = 2520,
+    seed: int | None = None,
+) -> pd.DataFrame:
+    """백테스트용 장기 시계열 생성.
+
+    단순 GBM+평균회귀는 실제 원자재의 통계적 성질과 다르다. 특히
+    인위적인 평균회귀는 추세추종을 실제보다 불리하게 보이게 만든다.
+    이 함수는 실제 원자재 시장의 세 가지 특성을 재현한다:
+
+      1. 레짐 전환 — 상승/하락/횡보 국면이 수개월~수년 지속
+      2. 변동성 군집 — 변동성이 큰 시기가 뭉쳐서 나타남 (GARCH 효과)
+      3. 팻테일 — 정규분포보다 극단값이 자주 발생 (Student-t)
+
+    ※ 그럼에도 이것은 합성 데이터다. 여기서 나온 백테스트 성과는
+      '코드가 올바르게 동작한다'만 증명하며, 전략의 실제 유효성은
+      증명하지 못한다. 실제 판단은 반드시 실데이터로 재검증할 것.
+    """
+    if seed is not None:
+        rng = np.random.default_rng(seed)
+    else:
+        rng = np.random.default_rng()
+
+    base = profile["base_price"]
+    base_vol = profile["volatility"]
+    vol_base = profile["volume_base"]
+
+    # --- 레짐 전환 (Markov): 0=상승, 1=하락, 2=횡보
+    # 전이확률을 낮게 잡아 국면이 평균 6~12개월 지속되도록 한다
+    regime_drift = np.array([0.0008, -0.0007, 0.00005])
+    regime_vol_mult = np.array([0.9, 1.35, 0.65])
+    transition = np.array([
+        [0.992, 0.004, 0.004],
+        [0.005, 0.990, 0.005],
+        [0.006, 0.006, 0.988],
+    ])
+
+    regimes = np.zeros(days, dtype=int)
+    regimes[0] = rng.integers(0, 3)
+    for i in range(1, days):
+        regimes[i] = rng.choice(3, p=transition[regimes[i - 1]])
+
+    # --- 변동성 군집 (GARCH(1,1) 근사)
+    # alpha+beta<1 이어도 Student-t 팻테일과 결합하면 개별 경로가 발산할 수 있다.
+    # 실제 선물시장의 일일 가격제한과 같은 역할로 shock/sigma 에 상한을 둔다.
+    omega, alpha, beta = base_vol**2 * 0.06, 0.07, 0.87
+    sigma_cap = 3.0 * base_vol
+    sigma2 = np.full(days, base_vol**2)
+    shocks = np.zeros(days)
+
+    for i in range(1, days):
+        sigma2[i] = omega + alpha * shocks[i - 1] ** 2 + beta * sigma2[i - 1]
+        sigma2[i] = min(sigma2[i], sigma_cap**2)
+        # Student-t(6) 표준화 → 초과첨도 약 3. ±4σ 절단으로 발산 피드백 차단.
+        t_draw = float(np.clip(rng.standard_t(df=6) / np.sqrt(6 / 4), -4.0, 4.0))
+        shocks[i] = np.sqrt(sigma2[i]) * regime_vol_mult[regimes[i]] * t_draw
+
+    # GARCH 클러스터링 '구조'는 유지하되 전체 변동성 '수준'은 목표치에 고정.
+    # 절단과 레짐 배수가 실현 변동성을 목표보다 밀어올리는 것을 보정한다.
+    realized = shocks.std()
+    if realized > 0:
+        shocks = shocks * (base_vol / realized)
+
+    log_ret = regime_drift[regimes] + shocks
+
+    # --- 누적 표류 정규화
+    # 레짐이 만드는 '국면별 추세'는 살리고, 10년에 걸친 무작위 표류만 제거한다.
+    # 전체 평균을 뺀 뒤 목표 총수익을 다시 주입하므로 국면 구조는 보존된다.
+    log_ret = log_ret - log_ret.mean()
+    total_drift = float(np.log(rng.uniform(0.55, 1.9)))   # 10년 누적 -45%~+90%
+    log_ret = log_ret + total_drift / days
+
+    path = np.cumsum(log_ret)
+    # 마지막 종가가 base(=현재가 수준)가 되도록 경로 전체를 평행이동
+    prices = base * np.exp(path - path[-1])
+
+    # --- 날짜 (주말 제외)
+    end_date = datetime(2026, 3, 27)
+    dates: list[datetime] = []
+    d = end_date - timedelta(days=int(days * 1.5))
+    while len(dates) < days:
+        if d.weekday() < 5:
+            dates.append(d)
+        d += timedelta(days=1)
+    dates = dates[-days:]
+
+    # --- OHLCV
+    intraday = np.sqrt(sigma2) * prices
+    opens = prices + rng.normal(0, intraday * 0.3)
+    highs = np.maximum(opens, prices) + np.abs(rng.normal(0, intraday * 0.5))
+    lows = np.minimum(opens, prices) - np.abs(rng.normal(0, intraday * 0.5))
+    lows = np.minimum(lows, np.minimum(opens, prices))
+    # 거래량은 변동성과 양의 상관 (실제 시장 특성)
+    vol_factor = 1.0 + 2.0 * (np.sqrt(sigma2) / base_vol - 1.0)
+    volumes = np.maximum(1000, vol_base * vol_factor * (1 + rng.normal(0, 0.25, days)))
+
+    return pd.DataFrame(
+        {
+            "Open": opens,
+            "High": highs,
+            "Low": lows,
+            "Close": prices,
+            "Volume": volumes.astype(int),
+        },
+        index=pd.DatetimeIndex(dates),
+    )
+
+
+def generate_backtest_universe(seed: int = 7, days: int = 2520) -> dict[str, pd.DataFrame]:
+    """백테스트용 원자재 유니버스 (기본 10년)."""
+    return {
+        name: generate_backtest_series(profile, days=days, seed=seed + i)
+        for i, (name, profile) in enumerate(COMMODITY_PROFILES.items())
+    }
+
+
+def generate_all_sample_commodities(seed: int = 42, days: int = 504) -> dict[str, pd.DataFrame]:
+    """모든 원자재 샘플 데이터 생성
+
+    Args:
+        days: 생성할 거래일 수. 백테스트에는 2500일(약 10년) 이상 권장.
+    """
     results = {}
     for i, (name, profile) in enumerate(COMMODITY_PROFILES.items()):
-        results[name] = generate_sample_data(profile, days=504, seed=seed + i)
+        results[name] = generate_sample_data(profile, days=days, seed=seed + i)
     return results
 
 
-def generate_all_sample_macro(seed: int = 100) -> dict[str, pd.DataFrame]:
+def generate_all_sample_macro(seed: int = 100, days: int = 504) -> dict[str, pd.DataFrame]:
     """모든 매크로 지표 샘플 데이터 생성"""
     results = {}
     for i, (name, profile) in enumerate(MACRO_PROFILES.items()):
-        results[name] = generate_sample_data(profile, days=504, seed=seed + i)
+        results[name] = generate_sample_data(profile, days=days, seed=seed + i)
     return results

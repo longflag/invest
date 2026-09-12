@@ -19,3 +19,6 @@ ENV/
 reports/
 *.csv
 *.xlsx
+
+# 거래 저널 (사용자별 상태)
+journal/*.jsonl
